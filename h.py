@@ -24,7 +24,7 @@ app.secret_key = secrets.token_bytes(32)
 app.config.update(
     MAX_CONTENT_LENGTH=256 * 1024 * 1024,
     SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SAMESITE='Strict'
+    SESSION_COOKIE_SAMESITE='Lax'
 )
 
 TASKS = {}
