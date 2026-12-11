@@ -92,7 +92,7 @@ def check_project_access(p):
 
 @app.before_request
 def guard():
-    public_endpoints = ('index', 'login', 'shared_project_page', 'shared_project_auth')
+    public_endpoints = ('index', 'login', 'shared_project_page', 'shared_project_auth', 'ping')
     if request.endpoint in public_endpoints:
         return
     if request.endpoint and request.endpoint.startswith('proj_'):
@@ -107,6 +107,10 @@ def guard():
 @app.errorhandler(Exception)
 def error(e):
     return jsonify(error=str(e)), getattr(e, 'code', 500) or 500
+
+@app.get('/ping')
+def ping():
+    return jsonify(status='alive', ts=int(time.time())), 200
 
 # ================= PROCESS & INTERACTIVE STDIN ENGINE =================
 def launch(p, n, cmd=None):
@@ -151,7 +155,6 @@ def send_stdin(t, text):
         payload = (text + '\n').encode('utf8')
         proc.stdin.write(payload)
         proc.stdin.flush()
-        # Echo user input into log so it looks like a real terminal
         t['out'].write(f'> {text}\n'.encode('utf8'))
     except Exception as ex:
         abort(400, f'Failed to send input: {ex}')
@@ -642,7 +645,6 @@ BASE_CSS = r'''
   }
   button.purple:hover{background:rgba(168,85,247,0.28);border-color:#a855f7}
 
-  /* Interactive Terminal Box */
   .term-wrap{
     background:#03060c;border:1px solid rgba(52,245,197,0.28);
     border-radius:14px;overflow:hidden;box-shadow:inset 0 2px 12px rgba(0,0,0,0.65);
@@ -1557,6 +1559,27 @@ if(csrf)init().catch(e=>toast(e.message));
 </body>
 </html>'''
 
+def start_auto_pinger(fallback_port):
+    def _ping_loop():
+        time.sleep(20)
+        while True:
+            try:
+                ext_url = os.environ.get('RENDER_EXTERNAL_URL', '').strip().rstrip('/')
+                if not ext_url:
+                    ext_url = os.environ.get('APP_URL', '').strip().rstrip('/')
+                target = (ext_url + '/ping') if ext_url else f'http://127.0.0.1:{fallback_port}/ping'
+
+                req = urllib.request.Request(target, headers={'User-Agent': 'XNS-KeepAlive/1.0'})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    resp.read(64)
+                print(f'[AUTO-PING] OK -> {target}')
+            except Exception as ex:
+                print(f'[AUTO-PING] Failed -> {ex}')
+            time.sleep(480)
+
+    t = threading.Thread(target=_ping_loop, daemon=True)
+    t.start()
+
 if __name__ == '__main__':
     if not STATE.exists():
         STATE.write_text(generate_password_hash('Xnshost2007'))
@@ -1566,80 +1589,88 @@ if __name__ == '__main__':
             pass
 
     host = os.environ.get('XNS_BIND', '0.0.0.0')
-    lan = '127.0.0.1'
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(('8.8.8.8', 80))
-            lan = sock.getsockname()[0]
-    except OSError:
-        pass
 
-    public = None
-    try:
-        with urllib.request.urlopen('https://api.ipify.org', timeout=4) as response:
-            public = str(ipaddress.IPv4Address(response.read(64).decode().strip()))
-    except Exception:
-        pass
-
-    candidates = [int(os.environ['XNS_PORT'])] if 'XNS_PORT' in os.environ else [443, 8443, 8080]
-    for port in candidates:
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                sock.bind((host, port))
-            break
-        except OSError:
-            continue
+    if 'PORT' in os.environ or 'RENDER' in os.environ:
+        port = int(os.environ.get('PORT', 10000))
+        start_auto_pinger(port)
+        print(f'Running on Cloud/Render HTTP port {port} | Admin Password: Xnshost2007')
+        app.config['SESSION_COOKIE_SECURE'] = False
+        app.run(host=host, port=port, threaded=True, debug=False)
     else:
-        sys.exit('No available port. Set XNS_PORT to another port.')
+        lan = '127.0.0.1'
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect(('8.8.8.8', 80))
+                lan = sock.getsockname()[0]
+        except OSError:
+            pass
 
-    from cryptography import x509
-    from cryptography.x509.oid import NameOID
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import rsa
-    from datetime import datetime, timedelta, timezone
+        public = None
+        try:
+            with urllib.request.urlopen('https://api.ipify.org', timeout=4) as response:
+                public = str(ipaddress.IPv4Address(response.read(64).decode().strip()))
+        except Exception:
+            pass
 
-    domain = os.environ.get('XNS_DOMAIN', '').strip()
-    names = [x509.DNSName('localhost')] + [
-        x509.IPAddress(ipaddress.ip_address(a))
-        for a in sorted(set(filter(None, ['127.0.0.1', lan, public])))
-    ]
-    if domain:
-        names.append(x509.DNSName(domain))
+        candidates = [int(os.environ['XNS_PORT'])] if 'XNS_PORT' in os.environ else [443, 8443, 8080]
+        for port in candidates:
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    sock.bind((host, port))
+                break
+            except OSError:
+                continue
+        else:
+            sys.exit('No available port. Set XNS_PORT to another port.')
 
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, domain or lan)])
-    now = datetime.now(timezone.utc)
-    cert = (
-        x509.CertificateBuilder()
-        .subject_name(subject)
-        .issuer_name(subject)
-        .public_key(key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(minutes=5))
-        .not_valid_after(now + timedelta(days=365))
-        .add_extension(x509.SubjectAlternativeName(names), critical=False)
-        .sign(key, hashes.SHA256())
-    )
+        from cryptography import x509
+        from cryptography.x509.oid import NameOID
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from datetime import datetime, timedelta, timezone
 
-    certpath = ROOT.parent / '.xns_cert.pem'
-    keypath = ROOT.parent / '.xns_key.pem'
-    certpath.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-    fd = os.open(str(keypath), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'wb') as f:
-        f.write(key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption()
-        ))
+        domain = os.environ.get('XNS_DOMAIN', '').strip()
+        names = [x509.DNSName('localhost')] + [
+            x509.IPAddress(ipaddress.ip_address(a))
+            for a in sorted(set(filter(None, ['127.0.0.1', lan, public])))
+        ]
+        if domain:
+            names.append(x509.DNSName(domain))
 
-    suffix = '' if port == 443 else ':' + str(port)
-    print('Admin Panel Password: Xnshost2007')
-    print('Local: https://127.0.0.1' + suffix)
-    print('LAN: https://' + lan + suffix)
-    if public:
-        print('Public (if reachable): https://' + public + suffix)
-    if domain:
-        print('Domain (DNS must point to VPS): https://' + domain + suffix)
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, domain or lan)])
+        now = datetime.now(timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(subject)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=5))
+            .not_valid_after(now + timedelta(days=365))
+            .add_extension(x509.SubjectAlternativeName(names), critical=False)
+            .sign(key, hashes.SHA256())
+        )
 
-    app.config['SESSION_COOKIE_SECURE'] = True
-    app.run(host=host, port=port, ssl_context=(str(certpath), str(keypath)), threaded=True, debug=False)
+        certpath = ROOT.parent / '.xns_cert.pem'
+        keypath = ROOT.parent / '.xns_key.pem'
+        certpath.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        fd = os.open(str(keypath), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'wb') as f:
+            f.write(key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption()
+            ))
+
+        suffix = '' if port == 443 else ':' + str(port)
+        print('Admin Panel Password: Xnshost2007')
+        print('Local: https://127.0.0.1' + suffix)
+        print('LAN: https://' + lan + suffix)
+        if public:
+            print('Public (if reachable): https://' + public + suffix)
+        if domain:
+            print('Domain (DNS must point to VPS): https://' + domain + suffix)
+
+        app.config['SESSION_COOKIE_SECURE'] = True
+        app.run(host=host, port=port, ssl_context=(str(certpath), str(keypath)), threaded=True, debug=False)
